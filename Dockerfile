@@ -17,5 +17,4 @@ ENV GRADIO_SERVER_NAME=0.0.0.0
 ENV GRADIO_SERVER_PORT=7860
 EXPOSE 7860
 
-# Change app.py to the name of your Gradio entry file
 CMD ["python", "app.py"]
