@@ -1,0 +1,81 @@
+name: security-scan
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Make reports folder
+        run: mkdir -p reports && chmod 777 reports
+
+      # 1. Secrets scan
+      - name: Secrets scan (gitleaks)
+        continue-on-error: true
+        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest detect --source /repo --report-format json --report-path /repo/reports/gitleaks.json
+
+      # 2. SAST
+      - name: Code scan (Semgrep)
+        continue-on-error: true
+        run: docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep semgrep scan --config p/owasp-top-ten --config p/python --json --output reports/semgrep.json
+
+      - name: Python security linter (Bandit)
+        continue-on-error: true
+        run: |
+          pip install bandit
+          bandit -r . -x ./reports,./.git -f json -o reports/bandit.json
+
+      # 3. SCA, secrets, and config checks on the repo files
+      - name: Dependency and config scan (Trivy)
+        continue-on-error: true
+        run: docker run --rm -v "$PWD:/src" aquasec/trivy:latest fs /src --scanners vuln,secret,misconfig --format json --output /src/reports/trivy-fs.json
+
+      # 4. Container image scan
+      - name: Build image
+        run: docker build -t wildfire-app:ci .
+
+      - name: Image scan (Trivy)
+        continue-on-error: true
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/src" aquasec/trivy:latest image --format json --output /src/reports/trivy-image.json wildfire-app:ci
+
+      # 5. DAST against the app running in a container on this runner
+      - name: DAST (OWASP ZAP baseline)
+        continue-on-error: true
+        run: |
+          docker network create zapnet
+          docker run -d --name target --network zapnet wildfire-app:ci
+          sleep 60
+          docker logs target --tail 20
+          docker run --rm --network zapnet -v "$PWD/reports:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t http://target:7860 -r zap.html -J zap.json || true
+          docker stop target
+
+      # Summary shown on the run page
+      - name: Summarize findings
+        if: always()
+        run: |
+          {
+            echo "## Scan summary"
+            echo "- gitleaks findings: $(jq 'length' reports/gitleaks.json 2>/dev/null || echo n/a)"
+            echo "- Semgrep findings: $(jq '.results | length' reports/semgrep.json 2>/dev/null || echo n/a)"
+            echo "- Bandit findings: $(jq '.results | length' reports/bandit.json 2>/dev/null || echo n/a)"
+            echo "- Trivy repo High or Critical: $(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH" or .Severity=="CRITICAL")] | length' reports/trivy-fs.json 2>/dev/null || echo n/a)"
+            echo "- Trivy image High or Critical: $(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH" or .Severity=="CRITICAL")] | length' reports/trivy-image.json 2>/dev/null || echo n/a)"
+            echo "- ZAP alerts: $(jq '[.site[]?.alerts[]?] | length' reports/zap.json 2>/dev/null || echo n/a)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: reports/
